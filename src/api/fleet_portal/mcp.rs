@@ -20,14 +20,17 @@
 // stream that carried it. We issue no server→client requests and push no
 // notifications: resources (#299) are listable and readable, not subscribable
 // (`enable_resources` alone — `subscribe` / `list_changed` are separate opt-ins we
-// don't take). That matters because rmcp delivers server→client *requests* only on
-// the standalone GET stream, which most clients never open — read the
+// don't take). Read the
 // destructive-op confirmation note below before adding any.
 
 use std::{borrow::Cow, sync::Arc};
 
 use axum::{
-    extract::Path,
+    body::{to_bytes, Body},
+    extract::{Path, Request},
+    http::{header, Method, StatusCode},
+    middleware::Next,
+    response::{IntoResponse, Response},
     Json,
 };
 use base64::Engine;
@@ -356,7 +359,7 @@ fn tool_required_scope(name: &str) -> Option<&'static str> {
 //
 // #300 originally wired a server→client `elicitation/create` round-trip in front
 // of every destructive tool, gated on the client declaring elicitation support.
-// That hung `cancel_trip`/`cancel_load` indefinitely in production: rmcp routes
+// That hung `cancel_trip`/`cancel_load` indefinitely in production: rmcp 1 routed
 // every server→client REQUEST onto the session's standalone GET SSE stream
 // (`resolve_outbound_channel`: `Request(_) => OutboundChannel::Common`), never
 // onto the POST's own response stream. A client that declares the capability but
@@ -364,6 +367,9 @@ fn tool_required_scope(name: &str) -> Option<&'static str> {
 // error is swallowed inside rmcp's `CachedTx` — and `peer.elicit()` (which
 // applies no timeout) awaits a reply that can never arrive. The await sits ahead
 // of `handle_tool_call`, so the record isn't even touched.
+//
+// rmcp 3 sends such a request on the stream of the call that caused it (SEP-2260),
+// but a client may still never answer.
 //
 // Any reintroduction must not put an unbounded server→client round-trip on the
 // tool-call path, and must be exercised by a test whose client declares the
@@ -573,6 +579,36 @@ async fn completion_values(
     Ok(matches.into_iter().take(COMPLETION_LIMIT).collect())
 }
 
+/// Remove `"arguments": null` from a `tools/call`. Some clients write an empty
+/// optional as null, which rmcp 1 took for "no arguments" and rmcp 3 refuses
+/// before the call reaches `call_tool`. Any other body passes through untouched.
+pub(super) async fn drop_null_arguments(request: Request, next: Next) -> Response {
+    if request.method() != Method::POST {
+        return next.run(request).await;
+    }
+    let (mut parts, body) = request.into_parts();
+    // The router's RequestBodyLimitLayer already bounds this read.
+    let Ok(bytes) = to_bytes(body, usize::MAX).await else {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    };
+    let cleaned = serde_json::from_slice::<Value>(&bytes).ok().and_then(|mut message| {
+        let params = message.get_mut("params")?.as_object_mut()?;
+        if !params.get("arguments")?.is_null() {
+            return None;
+        }
+        params.remove("arguments");
+        serde_json::to_vec(&message).ok()
+    });
+    let body = match cleaned {
+        Some(json) => {
+            parts.headers.insert(header::CONTENT_LENGTH, json.len().into());
+            Body::from(json)
+        }
+        None => Body::from(bytes),
+    };
+    next.run(Request::from_parts(parts, body)).await
+}
+
 /// Build the rmcp Streamable HTTP service for mounting under `/fleet/mcp`.
 ///
 /// Stateful mode (the full Streamable HTTP transport): an `initialize` POST opens
@@ -614,7 +650,9 @@ pub fn mcp_service(state: &AppState) -> StreamableHttpService<OllieMcp, LocalSes
 ///
 /// Matched to the OAuth access-token TTL instead: a session cannot usefully
 /// outlive the bearer token that opened it, and that is also the upper bound on
-/// how long a session orphaned by a silently dropped connection can linger.
+/// how long a session orphaned by a silently dropped connection can linger. (One
+/// with a client still listening on its GET stream is kept; requests on it still
+/// need a valid token.)
 const MCP_SESSION_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8 * 3600);
 
 fn mcp_session_config() -> SessionConfig {
