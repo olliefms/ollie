@@ -218,6 +218,7 @@ pub fn data_router(state: &AppState) -> Router<AppState> {
 /// MCP endpoint with its own layering stack:
 ///   map_response_with_state (outer, sees auth 401s)
 ///     → require_fleet_user_auth (route_layer)
+///      → drop_null_arguments (route_layer)
 ///       → rmcp StreamableHttpService (nested; owns GET/POST/DELETE + JSON-RPC)
 ///
 /// The rmcp service is mounted with `nest_service` (not `post(...)`) because it
@@ -231,6 +232,7 @@ pub fn data_router(state: &AppState) -> Router<AppState> {
 fn mcp_router(state: &AppState) -> Router<AppState> {
     Router::new()
         .nest_service("/fleet/mcp", mcp::mcp_service(state))
+        .route_layer(axum::middleware::from_fn(mcp::drop_null_arguments))
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
             middleware::require_fleet_user_auth,

@@ -20,25 +20,29 @@
 // stream that carried it. We issue no server→client requests and push no
 // notifications: resources (#299) are listable and readable, not subscribable
 // (`enable_resources` alone — `subscribe` / `list_changed` are separate opt-ins we
-// don't take). That matters because rmcp delivers server→client *requests* only on
-// the standalone GET stream, which most clients never open — read the
+// don't take). Read the
 // destructive-op confirmation note below before adding any.
 
-use std::sync::Arc;
+use std::{borrow::Cow, sync::Arc};
 
 use axum::{
-    extract::Path,
+    body::{to_bytes, Body},
+    extract::{Path, Request},
+    http::{header, Method, StatusCode},
+    middleware::Next,
+    response::{IntoResponse, Response},
     Json,
 };
 use base64::Engine;
 use rmcp::{
     handler::server::ServerHandler,
     model::{
-        AnnotateAble, CallToolRequestParams, CallToolResult, CompleteRequestParams, CompleteResult,
-        CompletionInfo, Content, Implementation, InitializeResult, ListResourceTemplatesResult,
-        ListResourcesResult, ListToolsResult, PaginatedRequestParams, ProtocolVersion, RawResource,
-        RawResourceTemplate, ReadResourceRequestParams, ReadResourceResult, ResourceContents,
-        ServerCapabilities, ServerInfo, Tool, ToolAnnotations,
+        CallToolRequestParams, CallToolResponse, CallToolResult, CompleteRequestParams,
+        CompleteResult, CompletionInfo, ContentBlock, Implementation, InitializeResult,
+        ListResourceTemplatesResult, ListResourcesResult, ListToolsResult, PaginatedRequestParams,
+        ProtocolVersion, ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult,
+        Resource, ResourceContents, ResourceTemplate, ServerCapabilities, ServerConfig, Tool,
+        ToolAnnotations,
     },
     service::RequestContext,
     transport::streamable_http_server::{
@@ -77,7 +81,7 @@ impl OllieMcp {
 }
 
 impl ServerHandler for OllieMcp {
-    fn get_info(&self) -> ServerInfo {
+    fn get_info(&self) -> ServerConfig {
         InitializeResult::new(
             ServerCapabilities::builder()
                 .enable_tools()
@@ -92,6 +96,12 @@ impl ServerHandler for OllieMcp {
         ))
     }
 
+    /// Stay on the revisions that open with `initialize`. rmcp 3 would otherwise
+    /// also offer 2026-07-28, which has no sessions and is untested here.
+    fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
+        Cow::Borrowed(ProtocolVersion::known_up_to(&ProtocolVersion::LATEST_WITH_INITIALIZE))
+    }
+
     async fn list_tools(
         &self,
         _request: Option<PaginatedRequestParams>,
@@ -104,7 +114,7 @@ impl ServerHandler for OllieMcp {
         &self,
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, McpError> {
+    ) -> Result<CallToolResponse, McpError> {
         // Scope enforcement (#331): the auth middleware inserted the authenticated
         // fleet_user's FleetUserClaims into the HTTP request extensions; rmcp
         // forwards the request Parts into the RequestContext extensions. Resolve the
@@ -112,10 +122,11 @@ impl ServerHandler for OllieMcp {
         let scopes = fleet_user_scopes(&context);
         if let Some(required) = tool_required_scope(&request.name) {
             if !crate::models::permission::scope_granted(&scopes, required) {
-                return Ok(CallToolResult::error(vec![Content::text(format!(
+                return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
                     "{} denied: missing required scope '{required}'.",
                     request.name
-                ))]));
+                ))])
+                .into());
             }
         }
         // The authenticated caller's fleet_user id (for owner-protection/transfer
@@ -132,12 +143,12 @@ impl ServerHandler for OllieMcp {
                 let links = blob_resource_links(&request.name, &value, &args);
                 let mut result = CallToolResult::structured(value);
                 result.content.extend(links);
-                Ok(result)
+                Ok(result.into())
             }
             // Domain failures ("trip can't be cancelled, it's in_transit") are
             // recoverable feedback the model should read and adapt to, so they come
             // back as a normal result with isError: true — NOT a JSON-RPC error.
-            Err(ToolError::Domain(msg)) => Ok(CallToolResult::error(vec![Content::text(msg)])),
+            Err(ToolError::Domain(msg)) => Ok(CallToolResult::error(vec![ContentBlock::text(msg)]).into()),
             // An unknown tool name is a genuine protocol fault → JSON-RPC error.
             Err(ToolError::Unknown) => Err(McpError::invalid_params(
                 format!("unknown tool: {}", request.name),
@@ -183,9 +194,9 @@ impl ServerHandler for OllieMcp {
         &self,
         request: ReadResourceRequestParams,
         _context: RequestContext<RoleServer>,
-    ) -> Result<ReadResourceResult, McpError> {
+    ) -> Result<ReadResourceResponse, McpError> {
         let contents = read_ollie_resource(&self.state, &request.uri).await?;
-        Ok(ReadResourceResult::new(vec![contents]))
+        Ok(ReadResourceResult::new(vec![contents]).into())
     }
 
     /// Autocomplete high-cardinality reference arguments (customer_name, facility
@@ -348,7 +359,7 @@ fn tool_required_scope(name: &str) -> Option<&'static str> {
 //
 // #300 originally wired a server→client `elicitation/create` round-trip in front
 // of every destructive tool, gated on the client declaring elicitation support.
-// That hung `cancel_trip`/`cancel_load` indefinitely in production: rmcp routes
+// That hung `cancel_trip`/`cancel_load` indefinitely in production: rmcp 1 routed
 // every server→client REQUEST onto the session's standalone GET SSE stream
 // (`resolve_outbound_channel`: `Request(_) => OutboundChannel::Common`), never
 // onto the POST's own response stream. A client that declares the capability but
@@ -356,6 +367,9 @@ fn tool_required_scope(name: &str) -> Option<&'static str> {
 // error is swallowed inside rmcp's `CachedTx` — and `peer.elicit()` (which
 // applies no timeout) awaits a reply that can never arrive. The await sits ahead
 // of `handle_tool_call`, so the record isn't even touched.
+//
+// rmcp 3 sends such a request on the stream of the call that caused it (SEP-2260),
+// but a client may still never answer.
 //
 // Any reintroduction must not put an unbounded server→client round-trip on the
 // tool-call path, and must be exercised by a test whose client declares the
@@ -373,7 +387,7 @@ fn tool_required_scope(name: &str) -> Option<&'static str> {
 // ---------------------------------------------------------------------------
 
 /// Stable URI templates for the record types exposed as resources.
-fn resource_templates() -> Vec<rmcp::model::ResourceTemplate> {
+fn resource_templates() -> Vec<ResourceTemplate> {
     [
         ("ollie://blob/{id}", "Blob", "A stored document/blob, by UUID."),
         ("ollie://load/{id}", "Load", "A freight load record, by UUID."),
@@ -381,20 +395,18 @@ fn resource_templates() -> Vec<rmcp::model::ResourceTemplate> {
     ]
     .into_iter()
     .map(|(uri, name, desc)| {
-        RawResourceTemplate::new(uri, name)
+        ResourceTemplate::new(uri, name)
             .with_description(desc)
             .with_mime_type("application/json")
-            .no_annotation()
     })
     .collect()
 }
 
 /// Describe a blob as an MCP resource.
-fn blob_resource(b: &crate::models::BlobListItem) -> rmcp::model::Resource {
-    RawResource::new(format!("ollie://blob/{}", b.id), b.name.clone())
+fn blob_resource(b: &crate::models::BlobListItem) -> Resource {
+    Resource::new(format!("ollie://blob/{}", b.id), b.name.clone())
         .with_mime_type(b.mime_type.clone())
-        .with_size(b.size.max(0) as u32)
-        .no_annotation()
+        .with_size(b.size.max(0) as u64)
 }
 
 /// Build `resource_link` content items for blob-returning tools (#294), so clients
@@ -402,18 +414,18 @@ fn blob_resource(b: &crate::models::BlobListItem) -> rmcp::model::Resource {
 /// the Resources capability, #299) rather than opaque strings to parse. Fields
 /// beyond the URI are attached where known. `upload_blob` returns a presigned POST
 /// URL for a blob that does not exist yet, so it has nothing to link.
-fn blob_resource_links(tool: &str, value: &Value, args: &Value) -> Vec<Content> {
-    fn link_from(obj: &Value) -> Option<Content> {
+fn blob_resource_links(tool: &str, value: &Value, args: &Value) -> Vec<ContentBlock> {
+    fn link_from(obj: &Value) -> Option<ContentBlock> {
         let id = obj["id"].as_str()?;
         let name = obj["name"].as_str().unwrap_or(id);
-        let mut raw = RawResource::new(format!("ollie://blob/{id}"), name);
+        let mut raw = Resource::new(format!("ollie://blob/{id}"), name);
         if let Some(mime) = obj["mime_type"].as_str().or_else(|| obj["content_type"].as_str()) {
             raw = raw.with_mime_type(mime);
         }
         if let Some(size) = obj["size"].as_i64() {
-            raw = raw.with_size(size.max(0) as u32);
+            raw = raw.with_size(size.max(0) as u64);
         }
-        Some(Content::resource_link(raw))
+        Some(ContentBlock::resource_link(raw))
     }
     match tool {
         "list_blobs" | "search_blobs" => value["items"]
@@ -425,7 +437,7 @@ fn blob_resource_links(tool: &str, value: &Value, args: &Value) -> Vec<Content> 
         "get_blob_url" | "resummarize_blob" => args["id"]
             .as_str()
             .map(|id| {
-                vec![Content::resource_link(RawResource::new(
+                vec![ContentBlock::resource_link(Resource::new(
                     format!("ollie://blob/{id}"),
                     id,
                 ))]
@@ -567,6 +579,36 @@ async fn completion_values(
     Ok(matches.into_iter().take(COMPLETION_LIMIT).collect())
 }
 
+/// Remove `"arguments": null` from a `tools/call`. Some clients write an empty
+/// optional as null, which rmcp 1 took for "no arguments" and rmcp 3 refuses
+/// before the call reaches `call_tool`. Any other body passes through untouched.
+pub(super) async fn drop_null_arguments(request: Request, next: Next) -> Response {
+    if request.method() != Method::POST {
+        return next.run(request).await;
+    }
+    let (mut parts, body) = request.into_parts();
+    // The router's RequestBodyLimitLayer already bounds this read.
+    let Ok(bytes) = to_bytes(body, usize::MAX).await else {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    };
+    let cleaned = serde_json::from_slice::<Value>(&bytes).ok().and_then(|mut message| {
+        let params = message.get_mut("params")?.as_object_mut()?;
+        if !params.get("arguments")?.is_null() {
+            return None;
+        }
+        params.remove("arguments");
+        serde_json::to_vec(&message).ok()
+    });
+    let body = match cleaned {
+        Some(json) => {
+            parts.headers.insert(header::CONTENT_LENGTH, json.len().into());
+            Body::from(json)
+        }
+        None => Body::from(bytes),
+    };
+    next.run(Request::from_parts(parts, body)).await
+}
+
 /// Build the rmcp Streamable HTTP service for mounting under `/fleet/mcp`.
 ///
 /// Stateful mode (the full Streamable HTTP transport): an `initialize` POST opens
@@ -608,7 +650,9 @@ pub fn mcp_service(state: &AppState) -> StreamableHttpService<OllieMcp, LocalSes
 ///
 /// Matched to the OAuth access-token TTL instead: a session cannot usefully
 /// outlive the bearer token that opened it, and that is also the upper bound on
-/// how long a session orphaned by a silently dropped connection can linger.
+/// how long a session orphaned by a silently dropped connection can linger. (One
+/// with a client still listening on its GET stream is kept; requests on it still
+/// need a valid token.)
 const MCP_SESSION_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8 * 3600);
 
 fn mcp_session_config() -> SessionConfig {
@@ -2851,7 +2895,7 @@ mod tests {
 
     #[test]
     fn blob_resource_links_cover_each_tool_shape() {
-        let uri_of = |c: &Content| c.as_resource_link().map(|r| r.uri.clone());
+        let uri_of = |c: &ContentBlock| c.as_resource_link().map(|r| r.uri.clone());
 
         // list_blobs/search_blobs: one link per item, with mime + size.
         let value = json!({ "items": [

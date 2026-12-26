@@ -5877,6 +5877,16 @@ async fn mcp_call(
     serde_json::from_str(text).expect("inner JSON parse")
 }
 
+/// Some clients send `"arguments": null` for a tool called without any. rmcp 3
+/// refuses that by itself; `drop_null_arguments` keeps it working.
+#[tokio::test]
+async fn test_mcp_tool_call_accepts_null_arguments() {
+    let (server, _b, _d, _rx) = test_server().await;
+    let token = fleet_user_login(&server, "mcp_null@example.com", "password-mcp-null").await;
+    let result = mcp_call(&server, &token, "list_trucks", serde_json::Value::Null).await;
+    assert!(result["items"].is_array(), "unexpected result: {result}");
+}
+
 #[tokio::test]
 async fn test_mcp_create_trip_returns_trip_with_mileage_summary() {
     let (server, _b, _d, _rx) = test_server().await;

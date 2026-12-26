@@ -34,8 +34,8 @@ reqwest = { version = "0.12", default-features = false, features = [
     "json", "system-proxy", "rustls-tls-native-roots",
 ] }
 mime_guess = "2"
-pdf-extract = "0.7"
-lopdf = "0.34"
+pdf-extract = "0.12"
+lopdf = "0.42"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 base64 = { version = "0.22", features = ["std"] }
 chrono = { version = "0.4", features = ["serde"] }
@@ -57,7 +57,7 @@ url = "2"
 # default-features off drops the rmcp-macros proc-macro crate: the tool
 # catalogue in fleet_portal/mcp.rs is hand-authored, no #[tool] derives.
 # base64 stays for the blob Content/ResourceContents paths.
-rmcp = { version = "1.7", default-features = false, features = [
+rmcp = { version = "3.17", default-features = false, features = [
     "base64", "server", "transport-streamable-http-server",
     "transport-streamable-http-server-session", "tower",
 ] }
