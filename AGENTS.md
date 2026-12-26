@@ -35,7 +35,7 @@ ollie is a self-hosted freight **Transportation Management System (TMS)** writte
 
 The domain is exposed through three API surfaces: a **Fleet MCP** server (`POST /fleet/mcp`, preferred for AI agents), a **Fleet REST** API (`/fleet/api/v1`), and a **driver portal** (`/driver/api/v1`, JWT via passkey/PIN). Two static web apps ship with it: a fleet SPA at `/fleet` and a driver PWA at `/driver`. `GET /llms.txt` is the hand-written, agent-oriented tour of every surface and is the best high-level map of the running system.
 
-**Stack:** Axum 0.8, LanceDB 0.29, Arrow 58, async-channel 2, reqwest 0.12, pdf-extract 0.7, jsonwebtoken 10, webauthn-rs 0.5, utoipa 4. Facility geocoding uses the US Census geocoder; trip/load mileage uses OpenRouteService (HGV).
+**Stack:** Axum 0.8, LanceDB 0.29, Arrow 58, async-channel 2, reqwest 0.12, pdf-extract 0.12, jsonwebtoken 10, webauthn-rs 0.5, utoipa 4. Facility geocoding uses the US Census geocoder; trip/load mileage uses OpenRouteService (HGV).
 
 ## Codebase Layout
 
